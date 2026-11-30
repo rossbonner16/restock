@@ -1,0 +1,20 @@
+{
+  "name": "restock-local",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "firebase": "^13.4.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "jsdom": "^31.0.1",
+    "vite": "^5.4.0",
+    "vite-plugin-singlefile": "^2.0.1"
+  }
+}
