@@ -300,6 +300,28 @@ export default function Restock() {
     document.head.appendChild(l);
   }, []);
 
+  // Netlify injects a fixed "Powered by Netlify" badge (iframe#nl-badge-frame)
+  // at a near-maximum z-index, which lands on top of the bottom nav and hides
+  // the right-hand tabs. Measure it and lift the nav clear of it. If the badge
+  // is ever switched off in Netlify's project settings the lift returns to
+  // zero on its own, so this costs no screen space when there is no badge.
+  useEffect(() => {
+    const apply = () => {
+      const b = document.getElementById("nl-badge-frame");
+      const h = b ? Math.ceil(b.getBoundingClientRect().height) : 0;
+      document.documentElement.style.setProperty("--badge-lift", h ? h + 4 + "px" : "0px");
+    };
+    apply();
+    const iv = setInterval(apply, 500); // the badge iframe is injected after load
+    const stop = setTimeout(() => clearInterval(iv), 6000);
+    window.addEventListener("resize", apply);
+    return () => {
+      clearInterval(iv);
+      clearTimeout(stop);
+      window.removeEventListener("resize", apply);
+    };
+  }, []);
+
   // load + live-sync this household from Firestore
   useEffect(() => {
     if (!household || !db) return;
@@ -1556,7 +1578,7 @@ function JoinScreen({ onJoin }) {
 const CSS = `
 .larder{--paper:#EEF1EA;--card:#fff;--ink:#232A22;--green:#2F5D3F;--green-d:#1F3F2A;--amber:#E0962E;--amber-d:#C97E1C;--muted:#6B7568;--line:#DCE2D6;
   font-family:Inter,system-ui,sans-serif;color:var(--ink);background:var(--paper);
-  max-width:480px;margin:0 auto;min-height:100vh;position:relative;padding-bottom:78px;-webkit-font-smoothing:antialiased;}
+  max-width:480px;margin:0 auto;min-height:100vh;position:relative;padding-bottom:calc(78px + var(--badge-lift, 0px));-webkit-font-smoothing:antialiased;}
 .larder *{box-sizing:border-box;}
 .larder h1{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:26px;margin:0;letter-spacing:-.01em;color:var(--green-d);}
 .loading{padding:80px 24px;text-align:center;color:var(--muted);font-style:italic;}
@@ -1709,14 +1731,14 @@ const CSS = `
 .swipe-btn:active{transform:translateY(1px);}
 
 /* nav */
-.nav{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:480px;
+.nav{position:fixed;bottom:var(--badge-lift, 0px);left:50%;transform:translateX(-50%);width:100%;max-width:480px;
   display:flex;background:#fff;border-top:1px solid var(--line);padding:6px 4px calc(6px + env(safe-area-inset-bottom,0px));z-index:10;}
 .navbtn{flex:1;background:none;border:none;display:flex;flex-direction:column;align-items:center;gap:2px;
   padding:6px 0;color:var(--muted);font-family:inherit;font-size:11px;cursor:pointer;position:relative;}
 .navbtn.on{color:var(--green);}
 .navbtn .dot{position:absolute;top:4px;right:50%;margin-right:-16px;width:7px;height:7px;border-radius:50%;background:var(--amber);}
 
-.toast{position:fixed;bottom:92px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;
+.toast{position:fixed;bottom:calc(92px + var(--badge-lift, 0px));left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;
   padding:10px 18px;border-radius:22px;font-size:13.5px;z-index:20;box-shadow:0 4px 14px rgba(0,0,0,.2);}
 
 /* import sheet */
