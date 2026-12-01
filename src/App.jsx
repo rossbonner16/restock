@@ -1578,7 +1578,13 @@ function JoinScreen({ onJoin }) {
 const CSS = `
 .larder{--paper:#EEF1EA;--card:#fff;--ink:#232A22;--green:#2F5D3F;--green-d:#1F3F2A;--amber:#E0962E;--amber-d:#C97E1C;--muted:#6B7568;--line:#DCE2D6;
   font-family:Inter,system-ui,sans-serif;color:var(--ink);background:var(--paper);
-  max-width:480px;margin:0 auto;min-height:100vh;position:relative;padding-bottom:calc(78px + var(--badge-lift, 0px));-webkit-font-smoothing:antialiased;}
+  max-width:480px;margin:0 auto;min-height:100vh;position:relative;padding-bottom:calc(78px + var(--badge-lift, 0px));-webkit-font-smoothing:antialiased;
+  /* The swipe exit animation flings the card 620px sideways. Without this the
+     document widens to ~806px and the layout viewport never recovers, leaving
+     the page horizontally pannable after any swipe. clip (not hidden) is
+     deliberate: it clips the x axis without making .larder a scroll container,
+     so overflow-y stays visible and the fixed .nav is unaffected. */
+  overflow-x:clip;}
 .larder *{box-sizing:border-box;}
 .larder h1{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:26px;margin:0;letter-spacing:-.01em;color:var(--green-d);}
 .loading{padding:80px 24px;text-align:center;color:var(--muted);font-style:italic;}
