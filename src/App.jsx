@@ -1951,7 +1951,12 @@ const CSS = `
 
 /* swipe deck */
 .cta.inline{width:auto;display:inline-block;margin-top:14px;padding:11px 20px;}
-.deck{position:relative;height:360px;margin:6px 0 4px;}
+.deck{position:relative;margin:6px 0 4px;
+  /* Reclaim exactly the space the nav takes when it lifts over Netlify's
+     badge. Without this the add/skip buttons sit under the raised nav and
+     a tap on their centre hits a nav tab instead. Collapses to a plain
+     360px whenever there is no badge. */
+  height:calc(360px - var(--badge-lift, 0px));}
 .swipe-card{position:absolute;inset:0;background:#fff;border:1px solid var(--line);border-radius:20px;
   box-shadow:0 10px 24px rgba(40,55,40,.12);display:flex;align-items:center;justify-content:center;
   padding:24px;overflow:hidden;}
