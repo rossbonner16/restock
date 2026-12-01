@@ -113,6 +113,9 @@ function migrate(data) {
     data.stores = seen;
   }
   if (!Array.isArray(data.history)) data.history = [];
+  // Resolved product photos, keyed by item name (see resolveProductImage).
+  // Older documents predate this, so give them an empty cache.
+  if (!data.images || typeof data.images !== "object" || Array.isArray(data.images)) data.images = {};
   return data;
 }
 
@@ -195,6 +198,114 @@ function buildCandidates(data, listNames) {
     .sort((a, b) => b.count - a.count || (a.last < b.last ? 1 : a.last > b.last ? -1 : a.name.localeCompare(b.name)));
 }
 
+// ---- product photos -------------------------------------------------------
+// Swipe cards show a photo of the product. Lookups are slow, flaky and
+// sometimes fruitless, so the whole thing is arranged around never making the
+// deck wait: the card paints a designed tile straight away, a photo fades in
+// later if one turns up, and the answer is remembered in the household document
+// (data.images) so each item is only ever looked up once, on one device, for
+// everybody.
+const IMG_KEY = (name) => (name || "").trim().toLowerCase();
+const IMG_TTL = 1000 * 60 * 60 * 24 * 30; // forget a "no photo" answer after a month
+const IMG_TIMEOUT = 8000;                 // give up on a slow lookup
+const IMG_CONCURRENCY = 2;                // be gentle with a free API
+const IMG_GAP = 300;                      // ms between the start of two lookups
+
+// A cached entry is {url: string|null, ts: number}; url null means "looked, found
+// nothing". Anything older than IMG_TTL (and any entry from an older format) is
+// worth asking about again.
+function imageCacheHit(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  if (typeof entry.ts !== "number") return null;
+  if (entry.url === null) return Date.now() - entry.ts < IMG_TTL ? entry : null;
+  return typeof entry.url === "string" && entry.url ? entry : null;
+}
+
+// --- the provider ----------------------------------------------------------
+// THE ONLY PLACE THAT KNOWS WHERE PHOTOS COME FROM. To move to another source
+// (e.g. a grocer's own product pages) replace this one function: take a name,
+// return a URL string, or null for "nothing matches". Throw to signal a
+// network/service failure, which is not cached and is retried another time.
+// Open Food Facts: free, no key, permissive CORS, good on packaged goods and
+// thin on loose produce.
+async function lookupOpenFoodFacts(name, signal) {
+  const url =
+    "https://world.openfoodfacts.org/cgi/search.pl?search_terms=" +
+    encodeURIComponent(name) +
+    "&json=1&page_size=1&fields=product_name,image_front_small_url,image_front_url";
+  const res = await fetch(url, { signal, headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error("product search HTTP " + res.status);
+  const body = await res.json();
+  const hit = body && Array.isArray(body.products) ? body.products[0] : null;
+  const img = hit && (hit.image_front_small_url || hit.image_front_url);
+  return typeof img === "string" && /^https:\/\//.test(img) ? img : null;
+}
+
+const IMG_PROVIDER = lookupOpenFoodFacts;
+
+// --- the app's entry point -------------------------------------------------
+// Resolve one item name to a photo. Never throws, never hangs for long.
+//   {url: "https://..."} a photo
+//   {url: null}          asked, nothing to show (cache it, use the fallback)
+//   null                 the lookup itself failed; ask again some other time
+async function resolveProductImage(name) {
+  const q = (name || "").trim();
+  if (!q || typeof fetch !== "function") return null;
+  const ctl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = setTimeout(() => { try { ctl && ctl.abort(); } catch (e) {} }, IMG_TIMEOUT);
+  try {
+    const url = await IMG_PROVIDER(q, ctl ? ctl.signal : undefined);
+    return { url: url || null };
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Small queue so opening the deck trickles requests out instead of firing a
+// dozen at once. Resolves with whatever resolveProductImage returns.
+const imgQueue = { waiting: [], active: 0, last: 0 };
+const imgFailed = {}; // name -> when the lookup last failed, this session only
+const IMG_RETRY = 1000 * 60 * 5; // don't hammer a provider that is having a bad day
+function queueProductImage(name) {
+  const k = IMG_KEY(name);
+  if (imgFailed[k] && Date.now() - imgFailed[k] < IMG_RETRY) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    imgQueue.waiting.push({ name, resolve });
+    pumpImageQueue();
+  });
+}
+function pumpImageQueue() {
+  if (imgQueue.active >= IMG_CONCURRENCY || imgQueue.waiting.length === 0) return;
+  const wait = Math.max(0, imgQueue.last + IMG_GAP - Date.now());
+  if (wait > 0) {
+    if (!imgQueue.timer) {
+      imgQueue.timer = setTimeout(() => { imgQueue.timer = null; pumpImageQueue(); }, wait);
+    }
+    return;
+  }
+  const job = imgQueue.waiting.shift();
+  imgQueue.active++;
+  imgQueue.last = Date.now();
+  resolveProductImage(job.name).then(
+    (r) => {
+      imgQueue.active--;
+      if (r) delete imgFailed[IMG_KEY(job.name)];
+      else imgFailed[IMG_KEY(job.name)] = Date.now();
+      job.resolve(r);
+      pumpImageQueue();
+    },
+    () => {
+      imgQueue.active--;
+      imgFailed[IMG_KEY(job.name)] = Date.now();
+      job.resolve(null);
+      pumpImageQueue();
+    }
+  );
+  pumpImageQueue();
+}
+
 // ---- import parser --------------------------------------------------------
 // Turns pasted order history / receipt text into candidate {name, qty} items.
 const titleCase = (s) =>
@@ -246,7 +357,7 @@ function parseOrders(raw) {
 }
 
 // ---- icons ----------------------------------------------------------------
-const Icon = ({ name }) => {
+const Icon = ({ name, size = 22 }) => {
   const p = { fill: "none", stroke: "currentColor", strokeWidth: 1.7, strokeLinecap: "round", strokeLinejoin: "round" };
   const paths = {
     plan: <><rect x="3" y="4.5" width="18" height="16" rx="2.5" {...p} /><path d="M3 9h18M8 2.5v4M16 2.5v4M8 13h2M8 17h6" {...p} /></>,
@@ -255,9 +366,20 @@ const Icon = ({ name }) => {
     list: <><path d="M7 3h8l4 4v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z" {...p} /><path d="M14 3v4h4M9 12l1.5 1.5L13 11M9 17h6" {...p} /></>,
     history: <><path d="M3 12a9 9 0 1 0 3-6.7M3 4v3.5h3.5" {...p} /><path d="M12 7.5V12l3 2" {...p} /></>,
     swipe: <><rect x="5" y="4" width="14" height="16" rx="2.5" transform="rotate(-6 12 12)" {...p} /><path d="M9.5 12.5l1.8 1.8 3.2-3.6" {...p} /></>,
+    stores: <><path d="M4 8h16l-1.4 11a2 2 0 0 1-2 1.8H7.4a2 2 0 0 1-2-1.8L4 8Z" {...p} /><path d="M8.4 8 12 3l3.6 5" {...p} /></>,
+    menu: <><path d="M4 7h16M4 12h16M4 17h16" {...p} /></>,
   };
-  return <svg width="22" height="22" viewBox="0 0 24 24">{paths[name]}</svg>;
+  return <svg width={size} height={size} viewBox="0 0 24 24">{paths[name]}</svg>;
 };
+
+// Setup and management sections. These live in the header menu; the bottom nav
+// is kept for the shopping flow itself (Swipe, List, History).
+const MENU_TABS = [
+  ["plan", "Plan", "Pick this week's meals"],
+  ["meals", "Meals", "Your dishes and what's in them"],
+  ["staples", "Staples", "Always on the list"],
+];
+const NAV_TABS = [["swipe", "Swipe"], ["list", "List"], ["history", "History"]];
 
 // ===========================================================================
 export default function Restock() {
@@ -267,11 +389,14 @@ export default function Restock() {
   const [data, setData] = useState(null);
   const [ready, setReady] = useState(false);
   const [offline, setOffline] = useState(false);
-  const [tab, setTab] = useState("plan");
+  const [tab, setTab] = useState("swipe"); // Swipe is the front door
   const [openMeal, setOpenMeal] = useState(null);
   const [toast, setToast] = useState("");
   const [importCfg, setImportCfg] = useState(null); // {dest:'staples'|'meal'} or null
   const [storesOpen, setStoresOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuBtn = useRef(null);
+  const menuFirst = useRef(null);
   const saveTimer = useRef(null);
   const lastWritten = useRef(null); // JSON we last saved, to ignore our own echo
 
@@ -289,6 +414,7 @@ export default function Restock() {
     setReady(false);
     setHousehold(null);
     setStoresOpen(false);
+    setMenuOpen(false);
   };
 
   // load font
@@ -321,6 +447,25 @@ export default function Restock() {
       window.removeEventListener("resize", apply);
     };
   }, []);
+
+  // Header menu: Escape closes it and hands focus back to the button; opening
+  // it moves focus to the first entry so it is keyboard- and screen-reader
+  // navigable. Tapping outside is handled by the scrim under the panel.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e) => {
+      if (e.key === "Escape" || e.key === "Esc") {
+        setMenuOpen(false);
+        if (menuBtn.current) menuBtn.current.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    const t = setTimeout(() => { if (menuFirst.current) menuFirst.current.focus(); }, 0);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      clearTimeout(t);
+    };
+  }, [menuOpen]);
 
   // load + live-sync this household from Firestore
   useEffect(() => {
@@ -460,6 +605,10 @@ export default function Restock() {
     );
 
   const plannedCount = Object.values(data.plan).reduce((a, b) => a + (b || 0), 0);
+  // The menu button names the section you are in, so you always know where you
+  // landed once Plan/Meals/Staples left the bottom nav.
+  const inMenu = MENU_TABS.filter((t) => t[0] === tab)[0];
+  const menuLabel = inMenu ? inMenu[1] : "Menu";
 
   return (
     <div className="larder">
@@ -469,7 +618,7 @@ export default function Restock() {
         <div className="banner">Offline. Changes are saved on this device and will sync when you reconnect.</div>
       )}
 
-      <header className="head">
+      <header className={"head" + (menuOpen ? " menu-open" : "")}>
         <div className="brand">
           <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden>
             <path d="M4 8h16l-1.4 11a2 2 0 0 1-2 1.8H7.4a2 2 0 0 1-2-1.8L4 8Z" fill="#2F5D3F" />
@@ -482,12 +631,51 @@ export default function Restock() {
             <div className="brand-sub">Plan meals, fill the cart</div>
           </div>
         </div>
-        <button className="head-stores" onClick={() => setStoresOpen(true)}>
-          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden>
-            <path d="M4 8h16l-1.4 11a2 2 0 0 1-2 1.8H7.4a2 2 0 0 1-2-1.8L4 8Z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          Stores
-        </button>
+        <div className="menu-wrap">
+          <button
+            ref={menuBtn}
+            className={"head-menu" + (menuOpen ? " open" : "")}
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-haspopup="true"
+            aria-expanded={menuOpen}
+          >
+            <Icon name="menu" size={15} />
+            {menuLabel}
+            <svg className={"caret" + (menuOpen ? " up" : "")} width="11" height="11" viewBox="0 0 24 24" aria-hidden>
+              <path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+
+          {menuOpen && (
+            <>
+              <div className="menu-scrim" onClick={() => setMenuOpen(false)} />
+              <div className="menu-pop" role="menu" aria-label="Setup">
+                {MENU_TABS.map(([id, label, hint], n) => (
+                  <button
+                    key={id}
+                    role="menuitem"
+                    ref={n === 0 ? menuFirst : null}
+                    className={"menu-item" + (tab === id ? " on" : "")}
+                    onClick={() => { setTab(id); setMenuOpen(false); }}
+                  >
+                    <Icon name={id} size={19} />
+                    <span className="menu-text">{label}<em>{hint}</em></span>
+                    {tab === id && <b className="menu-tick" aria-hidden>✓</b>}
+                  </button>
+                ))}
+                <div className="menu-sep" role="separator" />
+                <button
+                  role="menuitem"
+                  className="menu-item"
+                  onClick={() => { setMenuOpen(false); setStoresOpen(true); }}
+                >
+                  <Icon name="stores" size={19} />
+                  <span className="menu-text">Stores<em>Rename and reorder your shops</em></span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       </header>
 
       <main className="screen">
@@ -529,14 +717,7 @@ export default function Restock() {
       </main>
 
       <nav className="nav">
-        {[
-          ["plan", "Plan"],
-          ["swipe", "Swipe"],
-          ["meals", "Meals"],
-          ["staples", "Staples"],
-          ["list", "List"],
-          ["history", "History"],
-        ].map(([id, label]) => (
+        {NAV_TABS.map(([id, label]) => (
           <button
             key={id}
             className={"navbtn" + (tab === id ? " on" : "")}
@@ -1155,6 +1336,35 @@ function SwipeView({ data, update, flash, stores, goImport }) {
   const behind = deck[i + 1];
   const added = useRef(0);
 
+  // Photos. Only the cards about to be seen are looked up, one or two requests
+  // at a time, and every answer is written back to the household document so
+  // it is only ever fetched once for everyone. Nothing here is awaited by the
+  // render: cards paint immediately with their fallback tile.
+  const images = data.images || {};
+  const asked = useRef({});
+  useEffect(() => {
+    deck.slice(i, i + 3).forEach((c) => {
+      const k = IMG_KEY(c.name);
+      if (!k || asked.current[k]) return;
+      if (imageCacheHit(images[k])) return;
+      asked.current[k] = true;
+      queueProductImage(c.name).then((r) => {
+        delete asked.current[k];
+        if (!r) return; // the lookup failed; leave it uncached and try later
+        update((d) => {
+          if (!d.images) d.images = {};
+          d.images[k] = { url: r.url || null, ts: Date.now() };
+        });
+      });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deck, i, images]);
+
+  const photoFor = (c) => {
+    const hit = c ? imageCacheHit(images[IMG_KEY(c.name)]) : null;
+    return hit ? hit.url : null;
+  };
+
   const commitAdd = (c) => {
     update((d) => {
       if (!d.extras) d.extras = [];
@@ -1233,7 +1443,7 @@ function SwipeView({ data, update, flash, stores, goImport }) {
       <div className="deck">
         {behind && (
           <div className="swipe-card behind">
-            <SwipeCardBody c={behind} />
+            <SwipeCardBody c={behind} photo={photoFor(behind)} />
           </div>
         )}
         <div
@@ -1246,7 +1456,7 @@ function SwipeView({ data, update, flash, stores, goImport }) {
         >
           <div className="swipe-badge add" style={{ opacity: addOp }}>ADD</div>
           <div className="swipe-badge skip" style={{ opacity: skipOp }}>SKIP</div>
-          <SwipeCardBody c={current} />
+          <SwipeCardBody c={current} photo={photoFor(current)} />
         </div>
       </div>
 
@@ -1258,15 +1468,43 @@ function SwipeView({ data, update, flash, stores, goImport }) {
   );
 }
 
-function SwipeCardBody({ c }) {
+function SwipeCardBody({ c, photo }) {
   return (
     <div className="swipe-body">
+      <ProductShot name={c.name} store={c.store} photo={photo} />
       <span className="chip big" style={{ background: storeColor(c.store) }}>{c.store || "Any store"}</span>
       <div className="swipe-name">{c.name}</div>
       <div className="swipe-sub">
         {c.count > 0 ? `Bought ${c.count}×` : "From your meals"}
         {c.last ? ` · last ${fmtDay(c.last)}` : ""}
       </div>
+    </div>
+  );
+}
+
+// The picture on a swipe card. Always draws a tile in the store's colour with
+// the item's initial — that is the finished look for anything with no photo
+// (loose produce, own-brand oddities), not a placeholder. When a photo does
+// exist it fades in over the tile; if it 404s or the household is offline the
+// tile simply stays.
+function ProductShot({ name, store, photo }) {
+  const [shown, setShown] = useState(false);
+  const [broken, setBroken] = useState(false);
+  useEffect(() => { setShown(false); setBroken(false); }, [photo]);
+  const initial = ((name || "?").trim()[0] || "?").toUpperCase();
+  return (
+    <div className="shot" style={{ "--tint": storeColor(store) }}>
+      <span className="shot-initial" aria-hidden>{initial}</span>
+      {photo && !broken && (
+        <img
+          className={"shot-img" + (shown ? " in" : "")}
+          src={photo}
+          alt=""
+          decoding="async"
+          onLoad={() => setShown(true)}
+          onError={() => setBroken(true)}
+        />
+      )}
     </div>
   );
 }
@@ -1722,8 +1960,19 @@ const CSS = `
 .swipe-card.behind{transform:scale(.94) translateY(14px);opacity:.6;z-index:1;}
 .swipe-body{text-align:center;}
 .chip.big{font-size:12.5px;padding:4px 12px;border-radius:20px;}
-.swipe-name{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:30px;line-height:1.15;
-  color:var(--ink);margin:16px 0 10px;word-break:break-word;}
+.swipe-name{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:27px;line-height:1.15;
+  color:var(--ink);margin:13px 0 8px;word-break:break-word;}
+
+/* product photo, with the designed fallback underneath it */
+.shot{position:relative;width:142px;height:142px;margin:0 auto 15px;border-radius:22px;overflow:hidden;
+  display:flex;align-items:center;justify-content:center;background-color:var(--tint);
+  background-image:linear-gradient(155deg,rgba(255,255,255,.26),rgba(0,0,0,.14));
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.2),0 6px 14px rgba(40,55,40,.14);}
+.shot-initial{font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:58px;line-height:1;
+  letter-spacing:-.02em;color:rgba(255,255,255,.94);text-shadow:0 1px 2px rgba(0,0,0,.14);}
+.shot-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#fff;
+  opacity:0;transition:opacity .28s ease;}
+.shot-img.in{opacity:1;}
 .swipe-sub{font-size:13.5px;color:var(--muted);}
 .swipe-badge{position:absolute;top:22px;font-family:'Bricolage Grotesque',sans-serif;font-weight:700;
   font-size:26px;letter-spacing:.08em;padding:4px 12px;border-radius:10px;border:3px solid;transform:rotate(-12deg);pointer-events:none;}
@@ -1788,10 +2037,29 @@ const CSS = `
 .seg button{border:none;background:none;padding:7px 16px;border-radius:8px;font-family:inherit;font-size:13.5px;color:var(--muted);cursor:pointer;}
 .seg button.on{background:var(--green);color:#fff;}
 
-/* header stores button + stores manager */
-.head-stores{display:flex;align-items:center;gap:5px;background:#fff;border:1px solid var(--line);color:var(--green-d);
-  border-radius:20px;padding:7px 13px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;}
-.head-stores svg{color:var(--green);}
+/* header setup menu (Plan / Meals / Staples / Stores) + stores manager */
+.head.menu-open{z-index:24;}
+.menu-wrap{position:relative;z-index:2;}
+.head-menu{display:flex;align-items:center;gap:6px;background:#fff;border:1px solid var(--line);color:var(--green-d);
+  border-radius:20px;padding:7px 12px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;}
+.head-menu svg{color:var(--green);}
+.head-menu .caret{color:currentColor;opacity:.7;}
+.head-menu.open{background:var(--green);border-color:var(--green);color:#fff;}
+.head-menu.open svg{color:#fff;}
+.head-menu:focus-visible,.menu-item:focus-visible{outline:2px solid var(--amber);outline-offset:2px;}
+.menu-scrim{position:fixed;inset:0;z-index:1;}
+.menu-pop{position:absolute;top:calc(100% + 8px);right:0;z-index:2;width:256px;background:#fff;
+  border:1px solid var(--line);border-radius:16px;padding:6px;animation:pop .14s ease;
+  box-shadow:0 14px 30px rgba(40,55,40,.18);}
+@keyframes pop{from{transform:translateY(-6px);opacity:0;}to{transform:none;opacity:1;}}
+.menu-item{display:flex;align-items:center;gap:11px;width:100%;background:none;border:none;border-radius:11px;
+  padding:11px 10px;font-family:inherit;text-align:left;color:var(--ink);cursor:pointer;}
+.menu-item svg{flex:none;color:var(--green);}
+.menu-item.on,.menu-item:active{background:var(--paper);}
+.menu-text{display:flex;flex-direction:column;gap:2px;font-size:14.5px;font-weight:600;line-height:1.15;}
+.menu-text em{font-style:normal;font-size:11.5px;font-weight:400;color:var(--muted);}
+.menu-tick{margin-left:auto;color:var(--green);font-size:13px;}
+.menu-sep{height:1px;background:var(--line);margin:5px 8px;}
 .store-add{display:flex;gap:8px;margin:4px 0 14px;}
 .store-add input{flex:1;font-family:inherit;font-size:14px;background:#fff;border:1px solid var(--line);
   border-radius:10px;padding:11px;outline:none;color:var(--ink);}
